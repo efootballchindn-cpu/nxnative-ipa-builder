@@ -263,27 +263,34 @@ jobs:
           import sys
           from urllib.parse import urlparse, parse_qs
 
-          url = sys.argv[1].strip()
+          raw = sys.argv[1]
+          url = raw.strip().strip("\"'<>").strip()
+          # a pasted line may carry extra text: keep the first http(s) link
+          m0 = re.search(r"https?://\S+", url)
+          if m0:
+              url = m0.group(0)
           parsed = urlparse(url)
           query = parse_qs(parsed.query)
           file_id = None
+          idpat = r"[-A-Za-z0-9_]{20,}"
 
-          if parsed.netloc.lower() in (
-              "drive.google.com",
-              "www.drive.google.com",
-          ):
-              match = re.search(r"/file/d/([^/]+)", parsed.path)
-              if match:
-                  file_id = match.group(1)
-              elif query.get("id"):
-                  file_id = query["id"][0]
-
-          if not file_id and re.fullmatch(
-              r"[-A-Za-z0-9_]{20,}", url
-          ):
+          # any Google host (drive, docs, drive.usercontent...): /d/<id>, ?id=<id>
+          m = re.search(r"/d/(" + idpat + ")", parsed.path)
+          if m:
+              file_id = m.group(1)
+          elif query.get("id") and re.fullmatch(idpat, query["id"][0]):
+              file_id = query["id"][0]
+          elif re.fullmatch(idpat, url):
               file_id = url
 
           if not file_id:
+              kind = "folder link" if "/folders/" in parsed.path else "other"
+              sys.stderr.write(
+                  "Link shape (private parts hidden): "
+                  f"length={len(raw)}, host={parsed.netloc or 'none'}, "
+                  f"path_prefix={parsed.path[:12]!r}, kind={kind}, "
+                  f"has_id_query={'id' in query}, newlines={raw.count(chr(10))}\n"
+              )
               raise SystemExit(
                   "Could not extract a Google Drive file ID."
               )
@@ -416,6 +423,8 @@ jobs:
 
               validate_package(source)
               shutil.copy2(source, target)
+              with (work / "labels.tsv").open("a", encoding="utf-8") as lf:
+                  lf.write(f"{label}\t{target.name}\n")
 
               print(
                   f"Added {label}: {target.name} "
@@ -494,6 +503,8 @@ jobs:
 
                   shutil.copy2(source, target)
                   validate_package(target)
+                  with (work / "labels.tsv").open("a", encoding="utf-8") as lf:
+                      lf.write(f"{label}\t{target.name}\n")
 
                   print(
                       f"Added direct package: {target.name} "
@@ -586,8 +597,20 @@ jobs:
 
           candidates = set()
 
+          # Only the game and the update tell the base title ID. A DLC package
+          # (even a "standalone" one) carries its own ID and must not count.
+          skip = set()
+          labels = root.parent / "nxnative" / "labels.tsv"
+          if labels.is_file():
+              for line in labels.read_text(encoding="utf-8").splitlines():
+                  label, _, name = line.partition("\t")
+                  if label == "dlc":
+                      skip.add(name)
+
           for path in root.iterdir():
               if not path.is_file() or path.suffix.lower() not in extensions:
+                  continue
+              if path.name in skip:
                   continue
 
               for name in pfs0_names(path):
