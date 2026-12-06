@@ -342,6 +342,7 @@ jobs:
           rar_signatures = (
               b"Rar!\x1a\x07\x00",
               b"Rar!\x1a\x07\x01\x00",
+            b"PK\x03\x04",   # ZIP (unar extracts it too)
           )
 
           def validate_package(path):
@@ -440,7 +441,7 @@ jobs:
                   extract_dir = work / f"extracted-{label}"
                   extract_dir.mkdir(parents=True, exist_ok=True)
 
-                  print(f"{label}: RAR archive detected; extracting.")
+                  print(f"{label}: RAR/ZIP archive detected; extracting.")
 
                   subprocess.run(
                       [
@@ -461,7 +462,7 @@ jobs:
                   if not packages:
                       raise SystemExit(
                           f"No NSP/XCI/NSZ/XCZ packages found "
-                          f"in the {label} RAR archive."
+                          f"in the {label} archive."
                       )
 
                   for package in packages:
