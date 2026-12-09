@@ -18,18 +18,13 @@ on:
         type: string
         default: ""
       romfs_mode:
-        description: "Game files: separate (default) = small IPA, use the RomFS.img you already have in the app's Documents folder; bundle = the game inside the IPA"
+        description: "Game files: bundled inside the IPA (default), or separate = small IPA plus a RomFS.img you copy to the app's Documents folder"
         required: true
         type: choice
-        default: "separate (small IPA + RomFS.img)"
+        default: "bundle (game inside the IPA)"
         options:
-          - "separate (small IPA + RomFS.img)"
           - "bundle (game inside the IPA)"
-      upload_romfs_img:
-        description: "Also upload RomFS.img to R2 (leave off if you already have your RomFS.img: IPA only, saves time)"
-        required: false
-        type: boolean
-        default: false
+          - "separate (small IPA + RomFS.img)"
 
 permissions:
   contents: read
@@ -742,77 +737,6 @@ jobs:
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
 
-      - name: Add prebuilt GL shader library to the IPA (optional)
-        if: success()
-        env:
-          GL_SHADERS_URL: ${{ secrets.GLShaders_URL }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -z "${GL_SHADERS_URL:-}" ]]; then
-            echo "::notice::No GLShaders_URL secret; the IPA keeps the GL shader table the build made."
-            exit 0
-          fi
-
-          OUTPUT="$RUNNER_TEMP/NxNative.ipa"
-          X="$RUNNER_TEMP/glextra"
-          rm -rf "$X"; mkdir -p "$X/dl" "$X/stage"
-
-          # A Google Drive link to a .zip holding gl_shaders.tsv and gl_shaders.metallib
-          # (or to one of the two files; put both in one zip).
-          gdown --quiet --fuzzy "$GL_SHADERS_URL" -O "$X/dl/pack.download"
-          if unzip -tq "$X/dl/pack.download" >/dev/null 2>&1; then
-            unzip -q -o -j "$X/dl/pack.download" -d "$X/dl"
-          fi
-
-          TSV="$(find "$X/dl" -type f -name 'gl_shaders.tsv' | head -1 || true)"
-          LIB="$(find "$X/dl" -type f -name 'gl_shaders.metallib' | head -1 || true)"
-          if [[ -z "$TSV" || -z "$LIB" ]]; then
-            echo "::error::The download must contain gl_shaders.tsv and gl_shaders.metallib."
-            exit 1
-          fi
-          grep -q "GL shader ABI" "$TSV" || { echo "::error::gl_shaders.tsv has no 'GL shader ABI' header."; exit 1; }
-          [[ "$(head -c 4 "$LIB")" == "MTLB" ]] || { echo "::error::gl_shaders.metallib is not a Metal library."; exit 1; }
-          echo "GL table: $(grep -c -E '^[0-9a-f]{16}'$'\t' "$TSV") shaders; library $(stat -f%z "$LIB" 2>/dev/null || stat -c%s "$LIB") bytes"
-
-          APP="$(unzip -Z1 "$OUTPUT" | grep -E '^Payload/[^/]+\.app/' | head -1 | cut -d/ -f1-2)"
-          if [[ -z "$APP" ]]; then
-            echo "::error::No Payload/<name>.app inside the IPA."
-            exit 1
-          fi
-          echo "App bundle: $APP"
-
-          if unzip -Z1 "$OUTPUT" | grep -qx "$APP/msl/gl/gl_shaders.tsv"; then
-            echo "::warning::The IPA already has msl/gl/gl_shaders.tsv from the build; replacing it with the prebuilt one."
-            zip -q -d "$OUTPUT" "$APP/msl/gl/gl_shaders.tsv" "$APP/msl/gl/gl_shaders.metallib" || true
-          fi
-
-          mkdir -p "$X/stage/$APP/msl/gl"
-          cp "$TSV" "$X/stage/$APP/msl/gl/gl_shaders.tsv"
-          cp "$LIB" "$X/stage/$APP/msl/gl/gl_shaders.metallib"
-          # Append in place (the IPA can be tens of GB: `zip` would copy the whole archive first).
-          python - "$OUTPUT" "$APP" "$X/stage" <<'PY'
-          import sys, zipfile
-          ipa, app, stage = sys.argv[1:4]
-          with zipfile.ZipFile(ipa, "a", allowZip64=True) as z:
-              have = set(z.namelist())
-              for name, mode in (("gl_shaders.metallib", zipfile.ZIP_STORED), ("gl_shaders.tsv", zipfile.ZIP_DEFLATED)):
-                  arc = f"{app}/msl/gl/{name}"
-                  if arc in have:
-                      raise SystemExit(f"{arc} is still in the IPA after the removal step")
-                  info = zipfile.ZipInfo(arc)
-                  info.compress_type = mode
-                  info.external_attr = 0o644 << 16
-                  info.date_time = (2026, 1, 1, 0, 0, 0)
-                  with open(f"{stage}/{arc}", "rb") as f:
-                      z.writestr(info, f.read())
-          print("appended GL shader files")
-          PY
-
-          unzip -Z1 "$OUTPUT" | grep -E "/msl/gl/gl_shaders\.(tsv|metallib)$"
-          ls -lh "$OUTPUT"
-          rm -rf "$X"
-
       - name: Upload IPA to Cloudflare R2
         id: r2
         if: success()
@@ -827,7 +751,6 @@ jobs:
           R2_BUCKET: nxnative
           DEVICE: ${{ inputs.device }}
           ROMFS_MODE: ${{ inputs.romfs_mode }}
-          UPLOAD_ROMFS_IMG: ${{ inputs.upload_romfs_img }}
         run: |
           set -euo pipefail
           if [[ -z "${R2_ACCOUNT_ID:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
@@ -845,7 +768,7 @@ jobs:
           aws s3 cp "$RUNNER_TEMP/NxNative.ipa" "s3://${R2_BUCKET}/${KEY}" \
             --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
 
-          if [[ "${ROMFS_MODE:-}" == separate* && "${UPLOAD_ROMFS_IMG:-false}" == "true" ]]; then
+          if [[ "${ROMFS_MODE:-}" == separate* ]]; then
             IMG="$(find "$RUNNER_TEMP/GameFiles" -type f -iname 'RomFS.img' | head -1 || true)"
             if [[ -z "$IMG" ]]; then
               echo "::error::Separate mode, but RomFS.img was not found."
@@ -856,10 +779,6 @@ jobs:
             aws s3 cp "$IMG" "s3://${R2_BUCKET}/${IMGKEY}" \
               --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
             echo "Uploaded to R2: ${R2_BUCKET}/${IMGKEY}"
-          fi
-
-          if [[ "${ROMFS_MODE:-}" == separate* && "${UPLOAD_ROMFS_IMG:-false}" != "true" ]]; then
-            echo "::notice::IPA only: RomFS.img was not uploaded (use your existing RomFS.img)."
           fi
 
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
